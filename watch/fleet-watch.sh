@@ -26,7 +26,7 @@ jq empty "$POLICY_FILE" >/dev/null 2>&1 || {
 
 declare -A HOST_IPS=(
   ["spot-core"]="127.0.0.1"
-  ["spot-core-backup"]="192.168.60.40"
+  ["spot-core-backup"]="192.168.60.102"
   ["spot-worker-01"]="192.168.10.10"
   ["spot-worker-02"]="192.168.10.11"
   ["spot-worker-03"]="192.168.10.13"
