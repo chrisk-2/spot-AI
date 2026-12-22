@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal, InvalidOperation
 import shlex
 import json
 import logging
@@ -292,6 +293,7 @@ class ExecRequest(BaseModel):
     priority: ROLE | None = None
     queue_wait_ms: int | None = None
     queue_poll_ms: int | None = None
+    response_format: Literal["text", "number"] = "text"
 
 
 class ExecResult(BaseModel):
@@ -2032,9 +2034,47 @@ async def switch_active_allocation(previous, new_choice):
         increment_active(new_choice["worker"], new_choice["gpu_lane"], new_choice["model"])
 
 
+NUMBER_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"type": "number"}},
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+
+
+def number_response_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
+
+
+def number_response_text(text):
+    try:
+        value = json.loads(text, parse_int=Decimal, parse_float=Decimal,
+                           parse_constant=Decimal, object_pairs_hook=number_response_fields)
+    except (TypeError, ValueError, InvalidOperation):
+        raise HTTPException(status_code=502, detail={"message": "numeric response is not valid JSON"}) from None
+    if (type(value) is not dict or set(value) != {"answer"}
+            or type(value["answer"]) is not Decimal or not value["answer"].is_finite()):
+        raise HTTPException(status_code=502, detail={"message": "numeric response schema mismatch"})
+    return str(value["answer"])
+
+
 async def call_generate(worker_url, req, model):
+    payload = {"model": model, "prompt": req.prompt, "stream": req.stream}
+    if req.response_format == "number":
+        payload["format"] = NUMBER_RESPONSE_SCHEMA
+        payload["prompt"] = (
+            req.prompt + "\nReturn only one JSON object matching this schema: "
+            + json.dumps(NUMBER_RESPONSE_SCHEMA)
+            + ". The answer field must contain the calculated numeric result. Do not add explanation."
+        )
+        payload["options"] = {"temperature": 0, "num_predict": 128}
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        resp = await client.post(f"{worker_url}/api/generate", json={"model": model, "prompt": req.prompt, "stream": req.stream})
+        resp = await client.post(f"{worker_url}/api/generate", json=payload)
         resp.raise_for_status()
         return resp.json()
 
@@ -3391,6 +3431,8 @@ async def exec_route(req: ExecRequest):
     cfg = load_config()
     async with ACTIVE_LOCK:
         chosen, failures = await choose_worker_and_model(cfg, req)
+        if req.response_format == "number" and is_embed_request(req.role, chosen["model"]):
+            raise HTTPException(status_code=400, detail={"message": "numeric format requires a generation model"})
         increment_active(chosen["worker"], chosen["gpu_lane"], chosen["model"])
 
     data: dict[str, Any] = {}
@@ -3409,12 +3451,16 @@ async def exec_route(req: ExecRequest):
         else:
             final_choice, data, retry_events = await call_generate_with_retry(cfg, chosen, req)
             response_text = data.get("response", "")
+            if req.response_format == "number":
+                if data.get("done") is not True:
+                    raise HTTPException(status_code=502, detail={"message": "numeric response is incomplete"})
+                response_text = number_response_text(response_text)
     except Exception as exc:
         routing_audit = classify_route(cfg, req, initial_choice, final_choice, retry_events)
         if embed_mode:
             record_failure(chosen["worker"], type(exc).__name__, cfg)
         append_decision({"ts": started, "worker": final_choice["worker"], "gpu_lane": final_choice["gpu_lane"], "model": final_choice["model"], "role": req.role, "priority": priority_of_request(req), "burst_mode": final_choice["burst_mode"], "status": "error", "error": repr(exc), "failures_seen": failures[-20:], "retry_events": retry_events[-20:], "penalty": current_penalty(final_choice["worker"]), "request_tier": request_tier, "premium_escalated": request_tier in ("premium", "reasoning"), "premium_reason": premium_reason, "routing_audit": routing_audit})
-        append_routing_audit({"ts": started, "status": "error", "role": req.role, "priority": priority_of_request(req), "requested_model": req.model, "initial_worker": initial_choice["worker"], "final_worker": final_choice["worker"], "final_gpu_lane": final_choice["gpu_lane"], "final_gpu_label": final_choice["gpu_label"], "final_model": final_choice["model"], "retry_events": retry_events[-20:], **routing_audit})
+        append_routing_audit({"ts": started, "status": "error", "role": req.role, "priority": priority_of_request(req), "response_format": req.response_format, "requested_model": req.model, "initial_worker": initial_choice["worker"], "final_worker": final_choice["worker"], "final_gpu_lane": final_choice["gpu_lane"], "final_gpu_label": final_choice["gpu_label"], "final_model": final_choice["model"], "retry_events": retry_events[-20:], **routing_audit})
         raise
     finally:
         async with ACTIVE_LOCK:
@@ -3424,9 +3470,9 @@ async def exec_route(req: ExecRequest):
     record_latency(final_choice["worker"], final_choice["gpu_lane"], final_choice["model"], req.role, data)
     routing_audit = classify_route(cfg, req, initial_choice, final_choice, retry_events)
 
-    append_jsonl(EXEC_HISTORY_PATH, {"ts": started, "worker": final_choice["worker"], "worker_url": final_choice["worker_url"], "gpu_lane": final_choice["gpu_lane"], "gpu_label": final_choice["gpu_label"], "role_requested": req.role, "priority": priority_of_request(req), "model_requested": req.model, "model_used": final_choice["model"], "burst_mode": final_choice["burst_mode"], "prompt_chars": len(req.prompt), "response_chars": len(response_text), "total_duration": data.get("total_duration"), "load_duration": data.get("load_duration"), "prompt_eval_count": data.get("prompt_eval_count"), "eval_count": data.get("eval_count"), "retry_events": retry_events, "request_tier": request_tier, "premium_escalated": request_tier in ("premium", "reasoning"), "premium_reason": premium_reason, "routing_audit": routing_audit})
+    append_jsonl(EXEC_HISTORY_PATH, {"ts": started, "worker": final_choice["worker"], "worker_url": final_choice["worker_url"], "gpu_lane": final_choice["gpu_lane"], "gpu_label": final_choice["gpu_label"], "role_requested": req.role, "priority": priority_of_request(req), "response_format": req.response_format, "model_requested": req.model, "model_used": final_choice["model"], "burst_mode": final_choice["burst_mode"], "prompt_chars": len(req.prompt), "response_chars": len(response_text), "total_duration": data.get("total_duration"), "load_duration": data.get("load_duration"), "prompt_eval_count": data.get("prompt_eval_count"), "eval_count": data.get("eval_count"), "retry_events": retry_events, "request_tier": request_tier, "premium_escalated": request_tier in ("premium", "reasoning"), "premium_reason": premium_reason, "routing_audit": routing_audit})
     append_decision({"ts": started, "worker": final_choice["worker"], "gpu_lane": final_choice["gpu_lane"], "gpu_label": final_choice["gpu_label"], "model": final_choice["model"], "role": req.role, "priority": priority_of_request(req), "burst_mode": final_choice["burst_mode"], "status": "ok", "failures_seen": failures[-20:], "retry_events": retry_events[-20:], "latency": worker_latency_summary(final_choice["worker"]), "request_tier": request_tier, "premium_escalated": request_tier in ("premium", "reasoning"), "premium_reason": premium_reason, "routing_audit": routing_audit})
-    append_routing_audit({"ts": started, "status": "ok", "role": req.role, "priority": priority_of_request(req), "requested_model": req.model, "initial_worker": initial_choice["worker"], "final_worker": final_choice["worker"], "final_gpu_lane": final_choice["gpu_lane"], "final_gpu_label": final_choice["gpu_label"], "final_model": final_choice["model"], "retry_events": retry_events[-20:], **routing_audit})
+    append_routing_audit({"ts": started, "status": "ok", "role": req.role, "priority": priority_of_request(req), "response_format": req.response_format, "requested_model": req.model, "initial_worker": initial_choice["worker"], "final_worker": final_choice["worker"], "final_gpu_lane": final_choice["gpu_lane"], "final_gpu_label": final_choice["gpu_label"], "final_model": final_choice["model"], "retry_events": retry_events[-20:], **routing_audit})
 
     return ExecResult(ok=True, worker=final_choice["worker"], worker_url=final_choice["worker_url"], gpu_lane=final_choice["gpu_lane"], gpu_label=final_choice["gpu_label"], role_requested=req.role, model=final_choice["model"], response=response_text, raw=data)
 
@@ -3757,4 +3803,3 @@ async def admin_host_liveness_get(targets: str = "all"):
 @app.post("/admin/host-liveness")
 async def admin_host_liveness_post(payload: dict):
     return admin_host_liveness(payload.get("targets", "all"))
-
