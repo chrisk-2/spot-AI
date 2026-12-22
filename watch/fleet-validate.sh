@@ -312,10 +312,42 @@ check_worker_backup_freshness() {
 
 check_backup_metadata_visibility() {
   local count
-  count="$(find /mnt/collective/backups \
-    -path '/mnt/collective/backups/spot-worker-*/worker-config/*/metadata.json' \
-    -type f 2>/dev/null | wc -l | tr -d ' ')"
-  if (( count >= 4 )); then pass "backup metadata visibility count=${count}"; else warn "backup metadata visibility unexpectedly low count=${count}"; fi
+  if ! count="$(timeout --kill-after=5s 30s python3 -I -B - <<'PY'
+import os
+from pathlib import Path
+import stat
+
+count = 0
+for worker in range(1, 7):
+    root = Path(f"/mnt/collective/backups/spot-worker-{worker:02d}/worker-config")
+    try:
+        generations = os.scandir(root)
+    except FileNotFoundError:
+        continue
+    with generations:
+        for generation in generations:
+            if not generation.is_dir(follow_symlinks=False):
+                continue
+            try:
+                info = os.stat(Path(generation.path) / "metadata.json", follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                count += 1
+                if count >= 4:
+                    print(count)
+                    raise SystemExit(0)
+print(count)
+PY
+  )"; then
+    fail "backup metadata visibility inspection failed or timed out"
+    return 0
+  fi
+  if (( count >= 4 )); then
+    pass "backup metadata visibility threshold met count>=4"
+  else
+    warn "backup metadata visibility unexpectedly low count=${count}"
+  fi
 }
 
 main() {
